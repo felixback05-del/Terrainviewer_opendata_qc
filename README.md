@@ -97,14 +97,19 @@ Utilisation en ligne de commande, sans interface :
 ## Données et licences
 
 - **LiDAR** : [Données LiDAR du Québec](https://www.donneesquebec.ca/recherche/dataset/donnees-lidar-du-quebec),
-  ministère des Ressources naturelles et des Forêts — données ouvertes.
-- **Cadastre** : service public du Cadastre du Québec. Les lignes de lot sont
-  fournies **à titre indicatif seulement, sans valeur légale**.
-- **Imagerie** : ESRI World Imagery, utilisée ici à des fins de démonstration.
-  Une source sous licence explicite est requise pour un usage commercial.
-- **Three.js** : licence MIT.
+  ministère des Ressources naturelles et des Forêts — **CC BY 4.0**,
+  © Gouvernement du Québec (© Gouvernement du Canada pour certaines tuiles).
+- **Cadastre** : Cadastre du Québec. Les lignes de lot sont fournies **à titre
+  indicatif seulement, sans valeur légale**.
+- **Imagerie** : ESRI World Imagery, à des fins de démonstration. Une source
+  sous licence explicite est requise pour un usage commercial.
+- **Fonds de carte** : OpenStreetMap (© contributeurs OpenStreetMap, ODbL).
 
-Chaque visualiseur généré affiche les dates d'acquisition du LiDAR utilisé et un
-avertissement indiquant que l'état actuel du terrain peut différer.
+Chaque visualiseur généré affiche les dates d'acquisition du LiDAR utilisé, la
+mention des données ouvertes du gouvernement du Québec, et un avertissement
+indiquant que l'état actuel du terrain peut différer.
 
 Le code de ce dépôt est publié sous licence MIT (voir `LICENSE`).
+**La liste complète des dépendances et de leurs licences — y compris celles
+embarquées dans l'exécutable (GDAL, PROJ, GEOS, Qhull, Three.js…) — se trouve
+dans [`CREDITS.md`](CREDITS.md).**
