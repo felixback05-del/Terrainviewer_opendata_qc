@@ -1,0 +1,24 @@
+# Environnement Python
+.venv/
+__pycache__/
+*.pyc
+
+# Artefacts de construction PyInstaller
+build/
+dist/
+*.spec
+
+# Sorties generees (viewers, cache de tuiles LiDAR, orthophotos)
+out/
+
+# Donnees LiDAR et index (telecharges automatiquement au besoin)
+*.laz
+*.LAZ
+*.las
+*.gpkg
+*.npy
+
+# Divers
+.claude/
+*.log
+Thumbs.db

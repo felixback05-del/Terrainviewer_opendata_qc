@@ -1,0 +1,25 @@
+# Terrain3D — dependances (Python 3.11+)
+# Installation :  python -m venv .venv
+#                 .venv\Scripts\python -m pip install -r packaging/requirements.txt
+
+# Geospatial
+geopandas>=1.0
+pyogrio>=0.10
+shapely>=2.0
+pyproj>=3.6
+
+# LiDAR
+laspy>=2.5
+lazrs>=0.6
+
+# Calcul
+numpy>=1.26
+scipy>=1.11
+
+# Interface / carte
+tkintermapview>=1.29
+pillow>=10.0
+requests>=2.31
+
+# Packaging (optionnel, seulement pour construire l'executable)
+pyinstaller>=6.0
