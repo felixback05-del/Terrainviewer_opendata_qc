@@ -1,4 +1,4 @@
-# Terrain3D
+# Terrainviewer_opendata_qc
 
 Génère, à partir des données LiDAR ouvertes du Québec, un **visualiseur 3D autonome
 en HTML** pour n'importe quel emplacement : surface du terrain, bâtiments LOD2
