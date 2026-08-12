@@ -18,6 +18,9 @@ out/
 *.gpkg
 *.npy
 
+# Archives de distribution (a publier comme asset de Release, jamais dans le depot)
+*.zip
+
 # Divers
 .claude/
 *.log
