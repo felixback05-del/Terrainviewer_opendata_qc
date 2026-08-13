@@ -10,6 +10,7 @@ import queue
 import sys
 import threading
 import tkinter as tk
+import traceback
 import webbrowser
 from pathlib import Path
 from tkinter import filedialog, ttk
@@ -414,11 +415,20 @@ class App(tk.Tk):
         radius = self._effective_radius()
 
         def worker():
+            # Au premier lancement, l'index MERN (~159 Mo) se telecharge ici :
+            # sans retour visuel l'application parait figee plusieurs minutes.
+            def idx_prog(f):
+                if not self.running:      # ne pas ecraser la barre d'une generation
+                    self.log_q.put(("__prog__", (f, "Index des tuiles LiDAR")))
+
             try:
-                ds = pipeline.list_datasets(lat, lon, radius, log=self._log)
+                ds = pipeline.list_datasets(lat, lon, radius, log=self._log,
+                                            progress=idx_prog)
             except Exception as e:
                 self._log(f"ERREUR liste des jeux de données : {e}")
+                self.log_q.put(("__idxdone__", None))
                 return
+            self.log_q.put(("__idxdone__", None))
             n_brut = sum(1 for d in ds if not d["classifie"])
             ds = [d for d in ds if d["classifie"]]
             self.datasets = ds
@@ -492,6 +502,8 @@ class App(tk.Tk):
             p.delete()
         self.tile_polys = []
         n_cl = 0
+        n_failed = 0
+        last_err = None
         # classifiees en bleu fin ; non classifiees en jaune epais (pas de
         # detection de batiments possible dans ces secteurs)
         for t in sorted(tiles, key=lambda x: x["classifie"], reverse=True):
@@ -504,8 +516,12 @@ class App(tk.Tk):
                     fill_color=None,
                     border_width=2 if classified else 5,
                     name=f"{t['nom']} — {t['type']}"))
-            except Exception:
-                pass
+            except Exception as e:
+                n_failed += 1
+                last_err = e
+        if n_failed:
+            self._log(f"{n_failed} tuile(s) non affichable(s) sur la carte "
+                      f"(derniere erreur : {last_err}).")
         if self.tile_polys:
             self.limits_btn.config(text="Masquer\nles limites")
             n_raw = len(tiles) - n_cl
@@ -573,6 +589,9 @@ class App(tk.Tk):
             self._log("Terminé.")
         except Exception as e:
             self._log(f"ERREUR : {e}")
+            # La trace complete reste dans le journal : sans elle, un echec en
+            # cours de traitement est impossible a diagnostiquer a distance.
+            self._log(traceback.format_exc().rstrip())
         finally:
             self.log_q.put(("__done__", None))
 
@@ -589,6 +608,12 @@ class App(tk.Tk):
                     self.btn.config(state="normal", text="Générer la vue 3D")
                     self.pbar.config(value=0)
                     self.stage_lbl.config(text="")
+                elif kind == "__idxdone__":
+                    # Fin d'une tache de fond (index/tuiles) : on nettoie
+                    # l'indicateur sans toucher a l'etat d'une generation.
+                    if not self.running:
+                        self.pbar.config(value=0)
+                        self.stage_lbl.config(text="")
                 elif kind == "__prog__":
                     frac, label = msg
                     self.pbar.config(value=round(frac * 100))

@@ -29,12 +29,21 @@ REFIT_EVERY = 250
 MAX_ROOF_SLOPE_DEG = 75.0  # steeper fits are walls/antennas, rejected as seeds
 
 
+GRID_MARGIN = 2   # cells of empty border kept around the occupancy grid
+
+
 def cluster_buildings(pts, cell=MAX_GAP_CELL):
-    """Label points by building using occupancy grid + closing + 8-conn components."""
+    """Label points by building using occupancy grid + closing + 8-conn components.
+
+    The grid carries an empty margin: binary_closing erodes with border_value=0,
+    so a grid sized exactly to the points would shave off each building's outer
+    ring of cells and leave those (eave) points unlabelled.
+    """
     x0, y0 = pts[:, 0].min(), pts[:, 1].min()
-    ix = ((pts[:, 0] - x0) / cell).astype(np.int64)
-    iy = ((pts[:, 1] - y0) / cell).astype(np.int64)
-    nx, ny = int(ix.max()) + 1, int(iy.max()) + 1
+    ix = ((pts[:, 0] - x0) / cell).astype(np.int64) + GRID_MARGIN
+    iy = ((pts[:, 1] - y0) / cell).astype(np.int64) + GRID_MARGIN
+    nx = int(ix.max()) + 1 + GRID_MARGIN
+    ny = int(iy.max()) + 1 + GRID_MARGIN
     occ = np.zeros((nx, ny), dtype=bool)
     occ[ix, iy] = True
     closed = ndimage.binary_closing(occ, structure=np.ones((3, 3)))

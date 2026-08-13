@@ -1,0 +1,31 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  pytest:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: packaging/requirements*.txt
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip -r packaging/requirements-dev.txt
+
+      # La suite est volontairement hors ligne : aucun telechargement MERN,
+      # cadastre ou imagerie. Les scripts de validation/ ne sont pas executes ici.
+      - name: Run tests
+        run: python -m pytest

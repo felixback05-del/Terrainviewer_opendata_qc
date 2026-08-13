@@ -4,9 +4,11 @@ __pycache__/
 *.pyc
 
 # Artefacts de construction PyInstaller
+# (Terrain3D.spec est la configuration de construction : il reste versionne.)
 build/
 dist/
 *.spec
+!Terrain3D.spec
 
 # Sorties generees (viewers, cache de tuiles LiDAR, orthophotos)
 out/

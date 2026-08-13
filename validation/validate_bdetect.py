@@ -1,7 +1,12 @@
 # -*- coding: utf-8 -*-
 """Validate building auto-detection: merge veg+building points (hiding the
 class labels), detect, then score against the true class 6."""
+import sys
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -10,7 +15,7 @@ import pipeline
 from buildingdetect import detect_buildings, HAG_MIN
 
 LAT, LON, RADIUS = 46.945913, -71.282267, 180.0
-OUT = Path(__file__).parent / "out"
+OUT = ROOT / "out"
 
 
 def main():

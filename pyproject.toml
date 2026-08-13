@@ -1,0 +1,10 @@
+[tool.pytest.ini_options]
+minversion = "7.0"
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
+filterwarnings = [
+    "error::DeprecationWarning:pipeline",
+    "error::DeprecationWarning:roofseg",
+    "error::DeprecationWarning:buildings3d",
+    "error::DeprecationWarning:buildingdetect",
+]

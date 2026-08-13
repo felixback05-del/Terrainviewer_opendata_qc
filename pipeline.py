@@ -10,6 +10,7 @@ import base64
 import json
 import math
 import os
+import re
 import shutil
 import time
 from pathlib import Path
@@ -22,61 +23,230 @@ import sys
 INDEX_LAYER = "Index_Tuiles_LiDAR"
 INDEX_URL = ("https://diffusion.mern.gouv.qc.ca/diffusion/RGQ/Lidar/_Index/"
              "Index_Lidar_GPKG.zip")
-# Emplacements ou l'index peut deja exister (aucun telechargement requis).
-INDEX_CANDIDATES = [
-    Path(os.environ.get("TERRAIN3D_INDEX", "")) if os.environ.get("TERRAIN3D_INDEX") else None,
-    Path(os.environ.get("LOCALAPPDATA", "")) / "Terrain3D" / "Index_Lidar.gpkg",
-    Path(r"C:\Users\felix\Documents\GEOLOC\EXECUTABLES_FINAUX"
-         r"\TELECHARGEMENT_LIDAR_MERN\data\Index_Lidar.gpkg"),
-]
+INDEX_NAME = "Index_Lidar.gpkg"
+INDEX_STAMP_NAME = "Index_Lidar.stamp.json"
+# L'index decompresse fait ~845 Mo : on refuse de commencer sans la place pour
+# le zip (~159 Mo) plus le gpkg, sinon on remplit le disque de l'utilisateur.
+INDEX_MIN_BYTES = 50 << 20            # en deca, le fichier est forcement tronque
+INDEX_FREE_BYTES_NEEDED = 1_200 << 20
+
+DOWNLOAD_RETRIES = 3
+DOWNLOAD_BACKOFF_S = 2.0
+# Une reponse HTTP tronquee sans erreur reseau donne un fichier plus court que
+# annonce : on tolere cet ecart relatif avant de rejeter le telechargement.
+SIZE_TOLERANCE = 0.02
+
 _index_cache = {}
 
 
-def ensure_index(log=None):
+def index_dir():
+    """Directory holding the downloaded MERN index and its stamp."""
+    base = os.environ.get("LOCALAPPDATA") or ""
+    return (Path(base) if base else Path.home()) / "Terrain3D"
+
+
+def index_candidates():
+    """Where an index may already sit, most explicit first.
+
+    Resolved on each call so tests and users can point TERRAIN3D_INDEX at a
+    local copy without reimporting the module.
+    """
+    cands = []
+    env = os.environ.get("TERRAIN3D_INDEX")
+    if env:
+        cands.append(Path(env))
+    cands.append(index_dir() / INDEX_NAME)
+    return cands
+
+
+# Conserve pour compatibilite : la liste vivante est index_candidates().
+INDEX_CANDIDATES = index_candidates()
+
+
+def _looks_like_gpkg(path):
+    """Cheap structural check: a GeoPackage is a SQLite 3 file tagged 'GPKG'.
+
+    Catches the case that used to brick the app — a download or extraction
+    killed part-way leaving a truncated file that every later run accepted.
+    """
+    try:
+        if path.stat().st_size < INDEX_MIN_BYTES:
+            return False
+        with open(path, "rb") as f:
+            head = f.read(72)
+    except OSError:
+        return False
+    if not head.startswith(b"SQLite format 3\x00"):
+        return False
+    # application_id lives at byte 68 ('GPKG'); older writers leave it empty.
+    app_id = head[68:72]
+    return app_id in (b"GPKG", b"\x00\x00\x00\x00")
+
+
+def _read_stamp(stamp_path):
+    try:
+        return json.loads(stamp_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def index_is_valid(path, stamp_path=None):
+    """True when `path` is a usable index. When a stamp written by a previous
+    successful download is present, the recorded size must match exactly."""
+    path = Path(path)
+    if not path.is_file() or not _looks_like_gpkg(path):
+        return False
+    if stamp_path is not None:
+        stamp = _read_stamp(Path(stamp_path))
+        if stamp and "size" in stamp and stamp["size"] != path.stat().st_size:
+            return False
+    return True
+
+
+def _free_bytes(path):
+    try:
+        return shutil.disk_usage(str(path)).free
+    except OSError:
+        return None
+
+
+def _download_to(url, dest, log, progress=None, label="", timeout=600,
+                 expected_bytes=None):
+    """Stream a URL to `dest` atomically via a .part file.
+
+    The partial file is only promoted once the body is complete, so an
+    interrupted run never leaves something a later run mistakes for a finished
+    download. Returns the number of bytes written.
+    """
+    tmp = dest.with_name(dest.name + ".part")
+    tmp.unlink(missing_ok=True)
+    done = 0
+    try:
+        with requests.get(url, stream=True, timeout=timeout) as r:
+            r.raise_for_status()
+            total = float(r.headers.get("Content-Length") or expected_bytes or 0)
+            nxt = 10
+            with open(tmp, "wb") as f:
+                for chunk in r.iter_content(chunk_size=1 << 20):
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    done += len(chunk)
+                    if progress and total:
+                        progress(min(done / total, 1.0))
+                    if total and done / total * 100 >= nxt:
+                        log(f"  {label}{done / total * 100:.0f} %")
+                        nxt += 10
+        if total and done < total * (1.0 - SIZE_TOLERANCE):
+            raise RuntimeError(
+                f"reponse tronquee : {done:,} octets recus sur {int(total):,} annonces")
+        os.replace(tmp, dest)
+        return done
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def ensure_index(log=None, progress=None, force=False):
     """Return the path to the MERN tile index, downloading it once if needed.
 
-    Looked up in order: $TERRAIN3D_INDEX, %LOCALAPPDATA%\\Terrain3D, a local
-    copy, then downloaded from Donnees Quebec (~159 Mo zip -> ~845 Mo gpkg).
-    """
-    log = log or log_default
-    if "path" in _index_cache:
-        return _index_cache["path"]
-    for cand in INDEX_CANDIDATES:
-        if cand and cand.is_file():
-            _index_cache["path"] = cand
-            return cand
+    Looked up in order: $TERRAIN3D_INDEX, then %LOCALAPPDATA%\\Terrain3D,
+    otherwise downloaded from Donnees Quebec (~159 Mo zip -> ~845 Mo gpkg).
 
+    Download and extraction are both atomic: a run killed part-way leaves no
+    file that a later run could mistake for a complete index. A cached index
+    that fails the structural check is discarded and fetched again.
+    """
     import zipfile
 
-    dest_dir = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Terrain3D"
+    log = log or log_default
+    if not force and "path" in _index_cache:
+        cached = _index_cache["path"]
+        if index_is_valid(cached, Path(cached).with_name(INDEX_STAMP_NAME)):
+            return cached
+        _index_cache.pop("path", None)
+
+    dest_dir = index_dir()
+    stamp_path = dest_dir / INDEX_STAMP_NAME
+
+    if not force:
+        for cand in index_candidates():
+            if not cand or not cand.is_file():
+                continue
+            sp = stamp_path if cand == dest_dir / INDEX_NAME else None
+            if index_is_valid(cand, sp):
+                _index_cache["path"] = cand
+                return cand
+            log(f"Index existant inutilisable (tronque ou corrompu) : {cand} — "
+                "il sera retelecharge.")
+            if cand == dest_dir / INDEX_NAME:
+                cand.unlink(missing_ok=True)
+                stamp_path.unlink(missing_ok=True)
+
     dest_dir.mkdir(parents=True, exist_ok=True)
+    free = _free_bytes(dest_dir)
+    if free is not None and free < INDEX_FREE_BYTES_NEEDED:
+        raise RuntimeError(
+            f"Espace disque insuffisant pour l'index LiDAR : {free / 1e9:.1f} Go "
+            f"libres dans {dest_dir}, ~{INDEX_FREE_BYTES_NEEDED / 1e9:.1f} Go requis.")
+
     zip_path = dest_dir / "Index_Lidar_GPKG.zip"
+    out = dest_dir / INDEX_NAME
     log("Index des tuiles LiDAR absent — telechargement unique (~159 Mo)...")
     t0 = time.time()
-    with requests.get(INDEX_URL, stream=True, timeout=600) as r:
-        r.raise_for_status()
-        total = float(r.headers.get("Content-Length") or 0)
-        done = 0
-        nxt = 10
-        with open(zip_path, "wb") as f:
-            for chunk in r.iter_content(chunk_size=1 << 20):
-                f.write(chunk)
-                done += len(chunk)
-                if total and done / total * 100 >= nxt:
-                    log(f"  index: {done / total * 100:.0f} %")
-                    nxt += 10
+    _download_to(INDEX_URL, zip_path, log,
+                 progress=(lambda f: progress(0.9 * f)) if progress else None,
+                 label="index: ")
     log(f"  telecharge en {time.time() - t0:.0f}s, decompression...")
-    with zipfile.ZipFile(zip_path) as z:
-        member = next((m for m in z.namelist() if m.lower().endswith(".gpkg")), None)
-        if member is None:
-            raise RuntimeError("Archive de l'index invalide (aucun .gpkg).")
-        with z.open(member) as src, open(dest_dir / "Index_Lidar.gpkg", "wb") as dst:
-            shutil.copyfileobj(src, dst, length=1 << 20)
-    zip_path.unlink(missing_ok=True)
-    out = dest_dir / "Index_Lidar.gpkg"
-    log(f"Index pret: {out} ({out.stat().st_size / 1e6:.0f} Mo)")
+
+    # Extraction atomique : on ecrit a cote puis on renomme, pour ne jamais
+    # laisser un gpkg partiel a l'emplacement definitif.
+    tmp_out = out.with_name(out.name + ".part")
+    tmp_out.unlink(missing_ok=True)
+    try:
+        with zipfile.ZipFile(zip_path) as z:
+            member = next((m for m in z.namelist() if m.lower().endswith(".gpkg")), None)
+            if member is None:
+                raise RuntimeError("Archive de l'index invalide (aucun .gpkg).")
+            with z.open(member) as src, open(tmp_out, "wb") as dst:
+                shutil.copyfileobj(src, dst, length=1 << 20)
+        if not _looks_like_gpkg(tmp_out):
+            raise RuntimeError("Le fichier extrait n'est pas un GeoPackage valide.")
+        os.replace(tmp_out, out)
+    except BaseException:
+        tmp_out.unlink(missing_ok=True)
+        raise
+    finally:
+        zip_path.unlink(missing_ok=True)
+
+    size = out.stat().st_size
+    try:
+        stamp_path.write_text(json.dumps(
+            {"size": size, "url": INDEX_URL, "downloaded": int(time.time())}),
+            encoding="utf-8")
+    except OSError as e:
+        log(f"  (empreinte de l'index non ecrite : {e})")
+    if progress:
+        progress(1.0)
+    log(f"Index pret: {out} ({size / 1e6:.0f} Mo)")
     _index_cache["path"] = out
     return out
+
+
+def clear_index(log=None):
+    """Delete the downloaded index so the next run fetches a fresh copy."""
+    log = log or log_default
+    d = index_dir()
+    removed = 0
+    for name in (INDEX_NAME, INDEX_NAME + ".part", INDEX_STAMP_NAME,
+                 "Index_Lidar_GPKG.zip", "Index_Lidar_GPKG.zip.part"):
+        p = d / name
+        if p.exists():
+            p.unlink(missing_ok=True)
+            removed += 1
+    _index_cache.pop("path", None)
+    log(f"Index supprime ({removed} fichier(s)) dans {d}.")
+    return removed
 _BASE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
 TEMPLATE = _BASE / "viewer_template.html"
 
@@ -119,12 +289,13 @@ def _aoi_geom(lat, lon, radius_m, aoi=None):
     return Polygon(ring)
 
 
-def list_tiles(lat, lon, radius_m, aoi=None, project=None, log=log_default):
+def list_tiles(lat, lon, radius_m, aoi=None, project=None, log=log_default,
+               progress=None):
     """Tile footprints intersecting the AOI, for drawing limits on the map.
     Returns list of dicts: nom, type, classifie, projet, ring [(lat, lon), ...]."""
     import geopandas as gpd
 
-    gdf = gpd.read_file(ensure_index(log), layer=INDEX_LAYER,
+    gdf = gpd.read_file(ensure_index(log, progress=progress), layer=INDEX_LAYER,
                         bbox=_aoi_bbox(lat, lon, radius_m), engine="pyogrio")
     if gdf.empty:
         return []
@@ -147,12 +318,12 @@ def list_tiles(lat, lon, radius_m, aoi=None, project=None, log=log_default):
     return out
 
 
-def list_datasets(lat, lon, radius_m, log=log_default):
+def list_datasets(lat, lon, radius_m, log=log_default, progress=None):
     """List LiDAR projects available at this location (all epochs), newest first."""
     import geopandas as gpd
 
-    gdf = gpd.read_file(ensure_index(log), layer=INDEX_LAYER, bbox=_aoi_bbox(lat, lon, radius_m),
-                        engine="pyogrio")
+    gdf = gpd.read_file(ensure_index(log, progress=progress), layer=INDEX_LAYER,
+                        bbox=_aoi_bbox(lat, lon, radius_m), engine="pyogrio")
     out = []
     if gdf.empty:
         return out
@@ -176,14 +347,16 @@ def list_datasets(lat, lon, radius_m, log=log_default):
     return out
 
 
-def query_tiles(lat, lon, radius_m, log=log_default, project=None, aoi=None):
+def query_tiles(lat, lon, radius_m, log=log_default, project=None, aoi=None,
+                progress=None):
     """Return index rows intersecting the AOI. If project is given, use that
     dataset (classified variant preferred); otherwise most-recent classified."""
     import geopandas as gpd
 
     bbox = _aoi_bbox(lat, lon, radius_m)
     log(f"Requete de l'index MERN (bbox {bbox[0]:.4f},{bbox[1]:.4f} -> {bbox[2]:.4f},{bbox[3]:.4f})...")
-    gdf = gpd.read_file(ensure_index(log), layer=INDEX_LAYER, bbox=bbox, engine="pyogrio")
+    gdf = gpd.read_file(ensure_index(log, progress=progress), layer=INDEX_LAYER,
+                        bbox=bbox, engine="pyogrio")
     if gdf.empty:
         raise RuntimeError("Aucune tuile LiDAR dans l'index pour cette zone.")
 
@@ -217,19 +390,61 @@ def query_tiles(lat, lon, radius_m, log=log_default, project=None, aoi=None):
     return gdf
 
 
-def download_tiles(gdf, cache_dir, log=log_default, progress=None):
-    """progress: callable(fraction 0..1) reporting bytes received across tiles."""
-    import threading
-    from concurrent.futures import ThreadPoolExecutor
+def _safe_tile_name(url, row):
+    """Filename for a cached tile, derived from the URL but never able to
+    escape the cache directory (the index is remote data, not a trusted path)."""
+    raw = url.rsplit("/", 1)[-1].split("?", 1)[0]
+    name = Path(raw).name.strip()
+    safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in name)
+    safe = safe.lstrip(".")[:120]          # pas de nom cache ni de ".."
+    if not safe:
+        safe = f"{row['NOM_TUILE']}.laz"
+    return safe
 
+
+def _expected_tile_bytes(row):
+    try:
+        return float(row.get("TAILLE_MO", 0) or 0) * 1e6
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _cached_tile_ok(dest, expected_bytes):
+    """A cached tile counts as complete only if its size is plausible.
+
+    Previously any non-empty file was accepted, so a truncated download stayed
+    in the cache forever and every later run reused the broken LAZ.
+    """
+    try:
+        size = dest.stat().st_size
+    except OSError:
+        return False
+    if size == 0:
+        return False
+    if expected_bytes and size < expected_bytes * (1.0 - SIZE_TOLERANCE):
+        return False
+    return True
+
+
+def download_tiles(gdf, cache_dir, log=log_default, progress=None):
+    """Download the AOI's LAZ tiles into `cache_dir`, reusing complete ones.
+
+    progress: callable(fraction 0..1) reporting bytes received across tiles.
+    Each tile is fetched atomically and retried on transient failures; a tile
+    that still fails is reported and skipped rather than sinking the batch.
+    """
+    import threading
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
+    # Restes d'une execution interrompue : ils ne servent a rien et occupent
+    # le disque (les telechargements ne reprennent pas en cours de route).
+    for stale in cache_dir.glob("*.part"):
+        stale.unlink(missing_ok=True)
+
     rows = [row for _, row in gdf.iterrows()]
-    total_bytes = 0.0
-    for row in rows:
-        try:
-            total_bytes += float(row.get("TAILLE_MO", 0) or 0) * 1e6
-        except (TypeError, ValueError):
-            pass
+    total_bytes = sum(_expected_tile_bytes(r) for r in rows)
     got = {"n": 0.0}
     lock = threading.Lock()
 
@@ -241,31 +456,93 @@ def download_tiles(gdf, cache_dir, log=log_default, progress=None):
 
     def fetch(row):
         url = str(row["TELECHARGEMENT_TUILE"]).strip()
-        name = url.split("/")[-1] or f"{row['NOM_TUILE']}.laz"
+        name = _safe_tile_name(url, row)
         dest = cache_dir / name
-        try:
-            size_b = float(row.get("TAILLE_MO", 0) or 0) * 1e6
-        except (TypeError, ValueError):
-            size_b = 0.0
-        if dest.exists() and dest.stat().st_size > 0:
-            log(f"Cache: {name} deja telecharge.")
-            bump(size_b)
-            return dest, row
-        log(f"Telechargement {name} (~{row.get('TAILLE_MO', '?')} Mo)...")
-        t0 = time.time()
-        with requests.get(url, stream=True, timeout=300) as r:
-            r.raise_for_status()
-            tmp = dest.with_suffix(".part")
-            with open(tmp, "wb") as f:
-                for chunk in r.iter_content(chunk_size=1 << 20):
-                    f.write(chunk)
-                    bump(len(chunk))
-            tmp.replace(dest)
-        log(f"  {name} termine en {time.time() - t0:.0f}s")
-        return dest, row
+        size_b = _expected_tile_bytes(row)
 
+        if dest.exists():
+            if _cached_tile_ok(dest, size_b):
+                log(f"Cache: {name} deja telecharge.")
+                bump(size_b)
+                return dest, row
+            log(f"Cache: {name} incomplet ({dest.stat().st_size / 1e6:.1f} Mo pour "
+                f"~{size_b / 1e6:.1f} Mo attendus) — retelechargement.")
+            dest.unlink(missing_ok=True)
+
+        last_err = None
+        for attempt in range(1, DOWNLOAD_RETRIES + 1):
+            before = got["n"]
+            try:
+                log(f"Telechargement {name} (~{row.get('TAILLE_MO', '?')} Mo)"
+                    + (f" [essai {attempt}/{DOWNLOAD_RETRIES}]" if attempt > 1 else "")
+                    + "...")
+                t0 = time.time()
+                written = _download_to(url, dest, log, timeout=300,
+                                       expected_bytes=size_b or None,
+                                       progress=None)
+                bump(written)
+                log(f"  {name} termine en {time.time() - t0:.0f}s")
+                return dest, row
+            except Exception as e:
+                last_err = e
+                # ne pas compter deux fois les octets d'un essai avorte
+                with lock:
+                    got["n"] = before
+                if attempt < DOWNLOAD_RETRIES:
+                    wait = DOWNLOAD_BACKOFF_S * attempt
+                    log(f"  {name} echoue ({e}) — nouvelle tentative dans {wait:.0f}s")
+                    time.sleep(wait)
+        log(f"ERREUR: {name} abandonne apres {DOWNLOAD_RETRIES} tentatives ({last_err}).")
+        return None
+
+    out = []
+    failed = 0
     with ThreadPoolExecutor(max_workers=min(4, max(1, len(rows)))) as ex:
-        return list(ex.map(fetch, rows))
+        futs = [ex.submit(fetch, r) for r in rows]
+        for fut in as_completed(futs):
+            res = fut.result()
+            if res is None:
+                failed += 1
+            else:
+                out.append(res)
+    if not out:
+        raise RuntimeError(
+            f"Aucune tuile n'a pu etre telechargee ({failed} echec(s)). "
+            "Verifiez la connexion reseau ou la disponibilite du service MERN.")
+    if failed:
+        log(f"ATTENTION: {failed} tuile(s) manquante(s) — la zone sera incomplete.")
+    return out
+
+
+def cache_size_bytes(cache_dir):
+    """Total size of the downloaded LAZ tile cache."""
+    cache_dir = Path(cache_dir)
+    if not cache_dir.is_dir():
+        return 0
+    return sum(p.stat().st_size for p in cache_dir.rglob("*") if p.is_file())
+
+
+def clear_tile_cache(cache_dir, log=log_default, keep_bytes=0):
+    """Delete cached tiles, oldest first, until the cache fits in keep_bytes.
+
+    keep_bytes=0 empties it. Returns the number of bytes reclaimed.
+    """
+    cache_dir = Path(cache_dir)
+    if not cache_dir.is_dir():
+        return 0
+    files = sorted((p for p in cache_dir.glob("*.laz") if p.is_file()),
+                   key=lambda p: p.stat().st_mtime)
+    total = cache_size_bytes(cache_dir)
+    freed = 0
+    for p in files:
+        if total - freed <= keep_bytes:
+            break
+        size = p.stat().st_size
+        p.unlink(missing_ok=True)
+        freed += size
+    log(f"Cache des tuiles: {freed / 1e6:.0f} Mo liberes, "
+        f"{(total - freed) / 1e6:.0f} Mo conserves.")
+    return freed
 
 
 def _extract_tile_worker(job):
@@ -378,11 +655,19 @@ def extract_points(tile_paths, lat, lon, radius_m, log=log_default, poly_wgs=Non
     return out, ref_epsg
 
 
+THIN_START_CELL = 0.4
+
+
 def thin_lowest(pts, target):
-    """Grid-thin keeping lowest Z per cell, growing the cell until <= target."""
+    """Grid-thin keeping lowest Z per cell, growing the cell until <= target.
+
+    Always returns (kept_points, cell_size_m) so callers never have to guess
+    which shape came back.
+    """
+    cell = THIN_START_CELL
     if len(pts) <= target:
-        return pts
-    cell = 0.4
+        return pts, cell
+    sel = None
     for _ in range(20):
         ix = np.floor(pts[:, 0] / cell).astype(np.int64)
         iy = np.floor(pts[:, 1] / cell).astype(np.int64)
@@ -395,7 +680,9 @@ def thin_lowest(pts, target):
         if len(sel) <= target:
             return pts[sel], cell
         cell *= 1.4
-    return pts[sel], cell
+    # 20 doublings were not enough: return the coarsest result with the cell
+    # size that actually produced it.
+    return pts[sel], cell / 1.4
 
 
 def subsample(pts, cap):
@@ -426,11 +713,7 @@ def build_tin(ground, log=log_default, target=None):
             + (f" ({dropped:,} doublons XY retires)" if dropped else "")
             + f", espacement ~{cell:.2f} m")
     else:
-        thinned = thin_lowest(ground, target or TIN_TARGET_VERTS)
-        if isinstance(thinned, tuple):
-            verts, cell = thinned
-        else:
-            verts, cell = thinned, 0.4
+        verts, cell = thin_lowest(ground, target or TIN_TARGET_VERTS)
     log(f"TIN: {len(verts):,} sommets sur {len(ground):,} points sol "
         f"(maille {cell:.2f} m), triangulation...")
     # Qhull fusionne des points si on lui donne des coordonnees MTM brutes
@@ -604,19 +887,173 @@ def encode_payload(tin_verts, tin_tris, classes, center_xy, log=log_default,
 THREE_JS = _BASE / "vendor" / "three.min.js"
 
 
+# Balise <script> distante de Three.js dans le gabarit ; elle DOIT etre
+# remplacee par la copie locale, sinon le viewer n'est plus autonome.
+_THREE_TAG_RE = re.compile(
+    r'<script\s+src="https?://[^"]*three(?:\.min)?\.js"\s*></script>', re.I)
+
+
+def _js_escape(text):
+    """Make a JSON blob safe to embed inside an inline <script> element."""
+    return text.replace("</", "<\\/").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+
+
+def _html_escape(text):
+    return (str(text).replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;"))
+
+
+def _substitute(html, placeholder, value, what):
+    """Replace a template placeholder, failing loudly if it is not there."""
+    if placeholder not in html:
+        raise RuntimeError(
+            f"Gabarit du viewer invalide : marqueur {what} ({placeholder!r}) introuvable "
+            f"dans {TEMPLATE}. Le gabarit et pipeline.py ne sont plus synchronises.")
+    return html.replace(placeholder, value)
+
+
 def write_viewer(payload, meta, out_path, log=log_default):
+    """Render the self-contained viewer. Raises if the template no longer
+    carries the placeholders or the remote Three.js tag this code expects."""
     html = TEMPLATE.read_text(encoding="utf-8")
-    html = html.replace(
-        '<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/0.128.0/three.min.js"></script>',
-        "<script>\n" + THREE_JS.read_text(encoding="utf-8") + "\n</script>",
-    )
-    html = html.replace("/*__PAYLOAD__*/null", json.dumps(payload))
-    html = html.replace("/*__META__*/null", json.dumps(meta, ensure_ascii=False))
-    html = html.replace("__TITLE__", meta["title"])
+
+    html, n_three = _THREE_TAG_RE.subn(
+        lambda _m: "<script>\n" + THREE_JS.read_text(encoding="utf-8") + "\n</script>",
+        html, count=1)
+    if n_three != 1:
+        raise RuntimeError(
+            f"Gabarit du viewer invalide : balise <script> Three.js distante introuvable "
+            f"dans {TEMPLATE}. Le viewer genere ne serait pas autonome.")
+
+    html = _substitute(html, "/*__PAYLOAD__*/null",
+                       _js_escape(json.dumps(payload)), "PAYLOAD")
+    html = _substitute(html, "/*__META__*/null",
+                       _js_escape(json.dumps(meta, ensure_ascii=False)), "META")
+    html = _substitute(html, "__TITLE__", _html_escape(meta["title"]), "TITLE")
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(html, encoding="utf-8")
     log(f"Viewer ecrit: {out_path} ({out_path.stat().st_size / 1e6:.1f} Mo)")
     return out_path
+
+
+def borrow_ground(lat, lon, radius_m, out_dir, ref_epsg, log=log_default, aoi=None):
+    """Fetch ground points from another epoch when the chosen dataset has none.
+
+    Returns (ground_array_in_ref_epsg, source_label) or (None, None) when no
+    other epoch at this location carries a ground class.
+    """
+    import geopandas as gpd
+    from pyproj import Transformer
+
+    log("Aucun point sol dans ce jeu de donnees — recherche du sol dans une autre epoque...")
+    g2 = gpd.read_file(ensure_index(log), layer=INDEX_LAYER,
+                       bbox=_aoi_bbox(lat, lon, radius_m), engine="pyogrio")
+    if g2.empty:
+        return None, None
+    g2 = g2[g2["TYPE_DONNEES"].astype(str).str.contains("sol|classifi", case=False, na=False)]
+    g2 = g2[g2.geometry.intersects(_aoi_geom(lat, lon, radius_m, aoi))]
+    recent = g2[g2["PLUS_RECENTE"].astype(str).str.strip().str.lower() == "oui"]
+    if not recent.empty:
+        g2 = recent
+    g2 = g2.drop_duplicates(subset="NOM_TUILE")
+    if g2.empty:
+        return None, None
+
+    sol_source = ", ".join(sorted({str(p) for p in g2["PROJET"].dropna().astype(str)}))
+    log(f"Sol emprunte a: {sol_source}")
+    tiles_sol = download_tiles(g2, Path(out_dir) / "cache", log)
+    cls_sol, sol_epsg = extract_points(tiles_sol, lat, lon, radius_m, log,
+                                       poly_wgs=aoi, wanted_override=set(CLASS_GROUND))
+    ground4 = cls_sol["ground"]
+    if sol_epsg != ref_epsg and len(ground4):
+        rp = Transformer.from_crs(f"EPSG:{sol_epsg}", f"EPSG:{ref_epsg}", always_xy=True)
+        gx, gy = rp.transform(ground4[:, 0], ground4[:, 1])
+        ground4 = np.column_stack((gx, gy, ground4[:, 2:]))
+    return ground4, sol_source
+
+
+def drape_lots(payload, tin_verts, lat, lon, radius_m, ref_epsg, log=log_default, aoi=None):
+    """Query the cadastre and drape lot lines onto the TIN, in place in payload."""
+    from scipy.spatial import cKDTree
+    from pyproj import Transformer
+    from shapely import contains_xy
+
+    try:
+        rings = fetch_lots(lat, lon, radius_m, log)
+    except Exception as e:
+        log(f"Cadastre indisponible ({e}), lignes de lot omises.")
+        return
+    if not rings:
+        return
+
+    gt = cKDTree(tin_verts[:, :2])
+    tr = Transformer.from_crs("EPSG:4326", f"EPSG:{ref_epsg}", always_xy=True)
+    cx0, cy0 = tr.transform(lon, lat)
+    clip_poly = None
+    if aoi is not None:
+        from shapely.geometry import Polygon
+
+        px, py = tr.transform([p[1] for p in aoi], [p[0] for p in aoi])
+        clip_poly = Polygon(zip(px, py)).buffer(5.0)
+
+    segs = []
+    n_lots = len({r0[0] for r0 in rings})
+    for _no, ring in rings:
+        xs, ys = tr.transform([p[0] for p in ring], [p[1] for p in ring])
+        pr = np.column_stack((xs, ys))
+        for i in range(len(pr) - 1):
+            a, b = pr[i], pr[i + 1]
+            dlen = float(np.hypot(*(b - a)))
+            if dlen < 1e-6:
+                continue
+            nsub = max(1, int(dlen // 2.0))
+            for k in range(nsub):
+                p0 = a + (b - a) * (k / nsub)
+                p1 = a + (b - a) * ((k + 1) / nsub)
+                mid = (p0 + p1) / 2
+                if clip_poly is not None:
+                    if not contains_xy(clip_poly, mid[0], mid[1]):
+                        continue
+                elif (mid[0] - cx0) ** 2 + (mid[1] - cy0) ** 2 > (radius_m + 3) ** 2:
+                    continue
+                segs.append((p0, p1))
+    if not segs:
+        return
+    arr = np.array(segs).reshape(-1, 2)
+    _, gi = gt.query(arr, k=1)
+    pts3 = np.column_stack((arr, tin_verts[gi, 2] + 0.25))
+    payload["lots"] = {
+        "pos": base64.b64encode(q16(pts3, np.array(payload["lo"]),
+                                    np.array(payload["span"])).tobytes()).decode("ascii"),
+        "nLots": n_lots,
+    }
+    log(f"Lignes de lot drapees: {n_lots} lots, {len(segs):,} segments.")
+
+
+def embed_ortho(payload, tin_verts, lat, lon, radius_m, ref_epsg, cache_dir, log=log_default):
+    """Fetch aerial imagery and store it plus per-vertex UVs in payload, in place."""
+    from io import BytesIO
+    from pyproj import Transformer
+
+    try:
+        img, bounds = fetch_ortho(lat, lon, radius_m, cache_dir, log)
+        if img is None:
+            return
+        tr = Transformer.from_crs(f"EPSG:{ref_epsg}", "EPSG:3857", always_xy=True)
+        mxs, mys = tr.transform(tin_verts[:, 0], tin_verts[:, 1])
+        u = (np.asarray(mxs) - bounds[0]) / (bounds[2] - bounds[0])
+        v = (np.asarray(mys) - bounds[1]) / (bounds[3] - bounds[1])
+        uvq = (np.clip(np.column_stack((u, v)), 0, 1) * 65535.0).astype("<u2")
+        buf = BytesIO()
+        img.save(buf, "JPEG", quality=82)
+        payload["ortho"] = {
+            "img": "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii"),
+            "uv": base64.b64encode(uvq.tobytes()).decode("ascii"),
+        }
+        log(f"Orthophoto integree ({len(buf.getvalue()) / 1e6:.1f} Mo JPEG)")
+    except Exception as e:
+        log(f"Orthophoto ignoree (erreur: {e})")
 
 
 def generate(lat, lon, radius_m, name, out_dir, log=log_default, project=None, aoi=None,
@@ -640,7 +1077,8 @@ def generate(lat, lon, radius_m, name, out_dir, log=log_default, project=None, a
             progress(max(0.0, min(1.0, f)), label)
 
     prog(0.02, "Index MERN")
-    gdf = query_tiles(lat, lon, radius_m, log, project=project, aoi=aoi)
+    gdf = query_tiles(lat, lon, radius_m, log, project=project, aoi=aoi,
+                      progress=lambda f: prog(0.02 + 0.03 * f, "Index MERN"))
     prog(0.05, "Telechargement des tuiles")
     tiles = download_tiles(gdf, out_dir / "cache", log,
                            progress=lambda f: prog(0.05 + 0.40 * f, "Telechargement des tuiles"))
@@ -651,27 +1089,10 @@ def generate(lat, lon, radius_m, name, out_dir, log=log_default, project=None, a
     ground4 = classes.pop("ground")
     sol_source = None
     if len(ground4) < 100:
-        log("Aucun point sol dans ce jeu de donnees — recherche du sol dans une autre epoque...")
-        import geopandas as gpd
-        g2 = gpd.read_file(INDEX_GPKG, layer=INDEX_LAYER,
-                           bbox=_aoi_bbox(lat, lon, radius_m), engine="pyogrio")
-        g2 = g2[g2["TYPE_DONNEES"].astype(str).str.contains("sol|classifi", case=False, na=False)]
-        recent = g2[g2["PLUS_RECENTE"].astype(str).str.strip().str.lower() == "oui"]
-        if not recent.empty:
-            g2 = recent
-        g2 = g2.drop_duplicates(subset="NOM_TUILE")
-        if not g2.empty:
-            sol_source = ", ".join(sorted({str(p) for p in g2["PROJET"].dropna().astype(str)}))
-            log(f"Sol emprunte a: {sol_source}")
-            tiles_sol = download_tiles(g2, out_dir / "cache", log)
-            cls_sol, sol_epsg = extract_points(tiles_sol, lat, lon, radius_m, log,
-                                               poly_wgs=aoi, wanted_override=set(CLASS_GROUND))
-            ground4 = cls_sol["ground"]
-            if sol_epsg != ref_epsg and len(ground4):
-                rp = __import__("pyproj").Transformer.from_crs(
-                    f"EPSG:{sol_epsg}", f"EPSG:{ref_epsg}", always_xy=True)
-                gx, gy = rp.transform(ground4[:, 0], ground4[:, 1])
-                ground4 = np.column_stack((gx, gy, ground4[:, 2:]))
+        borrowed, sol_source = borrow_ground(lat, lon, radius_m, out_dir, ref_epsg,
+                                             log=log, aoi=aoi)
+        if borrowed is not None:
+            ground4 = borrowed
     if len(ground4) < 100:
         raise RuntimeError("Trop peu de points sol pour construire un TIN "
                            "(aucune epoque avec classe sol ici).")
@@ -725,75 +1146,10 @@ def generate(lat, lon, radius_m, name, out_dir, log=log_default, project=None, a
                              lod2_data=lod2_data, hags=hags)
 
     prog(0.90, "Cadastre et imagerie")
-    # lot lines draped onto the TIN
-    try:
-        rings = fetch_lots(lat, lon, radius_m, log)
-    except Exception as e:
-        rings = []
-        log(f"Cadastre indisponible ({e}), lignes de lot omises.")
-    if rings:
-        from scipy.spatial import cKDTree as _KD
-        gt2 = _KD(tin_verts[:, :2])
-        tr43 = Transformer.from_crs("EPSG:4326", f"EPSG:{ref_epsg}", always_xy=True)
-        cx0, cy0 = tr43.transform(lon, lat)
-        clip_poly = None
-        if aoi is not None:
-            from shapely.geometry import Polygon as _Poly
-            px, py = tr43.transform([p[1] for p in aoi], [p[0] for p in aoi])
-            clip_poly = _Poly(zip(px, py)).buffer(5.0)
-        segs = []
-        n_lots = len({r0[0] for r0 in rings})
-        for _no, ring in rings:
-            xs, ys = tr43.transform([p[0] for p in ring], [p[1] for p in ring])
-            pr = np.column_stack((xs, ys))
-            for i in range(len(pr) - 1):
-                a, b = pr[i], pr[i + 1]
-                dlen = float(np.hypot(*(b - a)))
-                if dlen < 1e-6:
-                    continue
-                nsub = max(1, int(dlen // 2.0))
-                for k in range(nsub):
-                    p0 = a + (b - a) * (k / nsub)
-                    p1 = a + (b - a) * ((k + 1) / nsub)
-                    mid = (p0 + p1) / 2
-                    if clip_poly is not None:
-                        from shapely import contains_xy as _cxy
-                        if not _cxy(clip_poly, mid[0], mid[1]):
-                            continue
-                    elif (mid[0] - cx0) ** 2 + (mid[1] - cy0) ** 2 > (radius_m + 3) ** 2:
-                        continue
-                    segs.append((p0, p1))
-        if segs:
-            arr = np.array(segs).reshape(-1, 2)
-            _, gi2 = gt2.query(arr, k=1)
-            pts3 = np.column_stack((arr, tin_verts[gi2, 2] + 0.25))
-            lo_ = np.array(payload["lo"])
-            span_ = np.array(payload["span"])
-            payload["lots"] = {
-                "pos": base64.b64encode(q16(pts3, lo_, span_).tobytes()).decode("ascii"),
-                "nLots": n_lots,
-            }
-            log(f"Lignes de lot drapees: {n_lots} lots, {len(segs):,} segments.")
-
+    drape_lots(payload, tin_verts, lat, lon, radius_m, ref_epsg, log=log, aoi=aoi)
     if ortho:
-        try:
-            from io import BytesIO
-            img, bounds = fetch_ortho(lat, lon, radius_m, out_dir / "cache", log)
-            if img is not None:
-                t2 = Transformer.from_crs(f"EPSG:{ref_epsg}", "EPSG:3857", always_xy=True)
-                mxs, mys = t2.transform(tin_verts[:, 0], tin_verts[:, 1])
-                u = (np.asarray(mxs) - bounds[0]) / (bounds[2] - bounds[0])
-                vv = (np.asarray(mys) - bounds[1]) / (bounds[3] - bounds[1])
-                uvq = (np.clip(np.column_stack((u, vv)), 0, 1) * 65535.0).astype("<u2")
-                buf = BytesIO()
-                img.save(buf, "JPEG", quality=82)
-                payload["ortho"] = {
-                    "img": "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii"),
-                    "uv": base64.b64encode(uvq.tobytes()).decode("ascii"),
-                }
-                log(f"Orthophoto integree ({len(buf.getvalue()) / 1e6:.1f} Mo JPEG)")
-        except Exception as e:
-            log(f"Orthophoto ignoree (erreur: {e})")
+        embed_ortho(payload, tin_verts, lat, lon, radius_m, ref_epsg,
+                    out_dir / "cache", log=log)
 
     def uniq(col):
         vals = sorted({str(v).strip() for v in gdf[col].dropna().astype(str)})
@@ -853,10 +1209,13 @@ def generate_epochs(lat, lon, radius_m, name, out_dir, log=log_default, aoi=None
             log(f"Epoque {year} echouee: {e}")
     if not entries:
         raise RuntimeError("Aucune epoque n'a pu etre generee.")
-    ep_json = json.dumps([{"label": e["label"], "file": e["file"]} for e in entries],
-                         ensure_ascii=False)
+    ep_json = _js_escape(json.dumps([{"label": e["label"], "file": e["file"]}
+                                     for e in entries], ensure_ascii=False))
     for e in entries:
         txt = Path(e["path"]).read_text(encoding="utf-8")
+        if "/*__EPOCHS__*/null" not in txt:
+            raise RuntimeError(f"Marqueur EPOCHS introuvable dans {e['path']} : "
+                               "le selecteur d'epoques ne peut pas etre insere.")
         Path(e["path"]).write_text(txt.replace("/*__EPOCHS__*/null", ep_json, 1),
                                    encoding="utf-8")
     log(f"{len(entries)} epoques generees et reliees.")
@@ -865,8 +1224,8 @@ def generate_epochs(lat, lon, radius_m, name, out_dir, log=log_default, aoi=None
 
 def main():
     ap = argparse.ArgumentParser(description="Genere un viewer 3D de terrain depuis les donnees LiDAR MERN")
-    ap.add_argument("--lat", type=float, required=True)
-    ap.add_argument("--lon", type=float, required=True)
+    ap.add_argument("--lat", type=float)
+    ap.add_argument("--lon", type=float)
     ap.add_argument("--radius", type=float, default=150.0)
     ap.add_argument("--name", default="")
     ap.add_argument("--out", default=str(Path(__file__).parent / "out"))
@@ -875,7 +1234,36 @@ def main():
     ap.add_argument("--no-ortho", action="store_true", help="pas d'orthophoto drapee")
     ap.add_argument("--epochs", type=int, default=1, help="nombre d'epoques a generer (relie dans le HTML)")
     ap.add_argument("--open", action="store_true", help="ouvrir le viewer dans le navigateur")
+    ap.add_argument("--cache-info", action="store_true",
+                    help="afficher l'etat de l'index et du cache de tuiles, puis quitter")
+    ap.add_argument("--clear-index", action="store_true",
+                    help="supprimer l'index MERN telecharge (il sera repris au prochain lancement)")
+    ap.add_argument("--clear-cache", action="store_true",
+                    help="vider le cache des tuiles LAZ telechargees")
     args = ap.parse_args()
+
+    cache_dir = Path(args.out) / "cache"
+    if args.cache_info:
+        idx = index_dir() / INDEX_NAME
+        if idx.is_file():
+            ok = index_is_valid(idx, index_dir() / INDEX_STAMP_NAME)
+            print(f"Index   : {idx} ({idx.stat().st_size / 1e6:.0f} Mo) "
+                  f"— {'valide' if ok else 'CORROMPU, sera retelecharge'}")
+        else:
+            print(f"Index   : absent ({idx})")
+        print(f"Tuiles  : {cache_size_bytes(cache_dir) / 1e6:.0f} Mo dans {cache_dir}")
+        return
+    if args.clear_index:
+        clear_index()
+    if args.clear_cache:
+        clear_tile_cache(cache_dir)
+    if args.clear_index or args.clear_cache:
+        return
+
+    if args.lat is None or args.lon is None:
+        ap.error("--lat et --lon sont requis (ou utilisez --cache-info / "
+                 "--clear-index / --clear-cache)")
+
     if args.epochs > 1:
         paths = generate_epochs(args.lat, args.lon, args.radius, args.name, args.out,
                                 detect_bat=not args.no_detect, ortho=not args.no_ortho,

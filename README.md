@@ -69,7 +69,10 @@ buildings3d.py          Assemblage des modèles LOD2 (fusion, faîtes, murs)
 buildingdetect.py       Détection des bâtiments sans classe 6
 viewer_template.html    Gabarit du visualiseur 3D (Three.js embarqué)
 vendor/three.min.js     Three.js r128 (inséré dans chaque visualiseur généré)
-packaging/              requirements.txt et script de construction de l'exécutable
+packaging/              requirements et script de construction de l'exécutable
+Terrain3D.spec          Configuration PyInstaller (source unique de la construction)
+tests/                  Tests unitaires — hors ligne, aucun téléchargement
+validation/             Scripts de validation sur données réelles (réseau requis)
 ```
 
 ## Construire depuis les sources
@@ -90,6 +93,52 @@ Utilisation en ligne de commande, sans interface :
 
 ```bat
 .venv\Scripts\python pipeline.py --lat 46.9459 --lon -71.2823 --radius 180 --name demo --open
+```
+
+## Index des tuiles et cache
+
+L'index MERN (~159 Mo compressé, ~845 Mo décompressé) est téléchargé une seule
+fois vers `%LOCALAPPDATA%\Terrain3D`. Le téléchargement et la décompression sont
+atomiques : une exécution interrompue ne laisse jamais de fichier partiel qu'une
+exécution suivante prendrait pour un index complet. Un index qui échoue au
+contrôle d'intégrité est écarté et repris automatiquement.
+
+Si vous possédez déjà une copie de l'index, pointez-la et évitez le
+téléchargement :
+
+```bat
+set TERRAIN3D_INDEX=D:\donnees\Index_Lidar.gpkg
+```
+
+Les tuiles LAZ sont mises en cache dans `out\cache`. Une tuile dont la taille ne
+correspond pas à celle annoncée par l'index est retéléchargée plutôt que
+réutilisée. Les échecs réseau sont réessayés, et une tuile définitivement
+indisponible est signalée sans faire échouer les autres.
+
+```bat
+.venv\Scripts\python pipeline.py --cache-info      REM état de l'index et du cache
+.venv\Scripts\python pipeline.py --clear-index     REM forcer la reprise de l'index
+.venv\Scripts\python pipeline.py --clear-cache     REM vider les tuiles LAZ
+```
+
+## Tests
+
+```bat
+.venv\Scripts\python -m pip install -r packaging\requirements-dev.txt
+.venv\Scripts\python -m pytest
+```
+
+La suite s'exécute hors ligne en quelques secondes : géométrie (TIN,
+quantification, plans de toit, assemblage LOD2), rendu du visualiseur, et
+robustesse du téléchargement de l'index et du cache de tuiles.
+
+Les scripts de `validation/` mesurent la qualité sur des données réelles et
+téléchargent donc des tuiles :
+
+```bat
+.venv\Scripts\python validation\validate_bdetect.py    REM précision / rappel de la détection
+.venv\Scripts\python validation\validate_roofseg.py    REM LAZ coloré par plan de toit
+.venv\Scripts\python validation\segviewer.py           REM visualiseur de la segmentation
 ```
 
 ---

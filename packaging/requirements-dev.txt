@@ -1,0 +1,9 @@
+# Terrain3D — dependances de developpement
+# Installation :
+#   .venv\Scripts\python -m pip install -r packaging/requirements.txt
+#   .venv\Scripts\python -m pip install -r packaging/requirements-dev.txt
+# Puis :  .venv\Scripts\python -m pytest
+
+-r requirements.txt
+
+pytest>=7.0

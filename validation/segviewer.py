@@ -1,16 +1,21 @@
 # -*- coding: utf-8 -*-
 """Generate a web viewer showing the roof-plane segmentation colored per plane."""
-import base64
-import time
+import sys
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import base64
+import time
 import numpy as np
 
 import pipeline
 import roofseg
 
 LAT, LON, RADIUS = 46.945913, -71.282267, 180.0
-OUT = Path(__file__).parent / "out"
+OUT = ROOT / "out"
 
 
 def main():

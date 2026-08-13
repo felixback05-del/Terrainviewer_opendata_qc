@@ -1,12 +1,17 @@
 # -*- coding: utf-8 -*-
 """Test roof segmentation on the Lac-Beauport demo AOI; writes a colored LAZ."""
+import sys
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 import pipeline
 import roofseg
 
 LAT, LON, RADIUS = 46.945913, -71.282267, 180.0
-OUT = Path(__file__).parent / "out"
+OUT = ROOT / "out"
 
 
 def main():
